@@ -1,4 +1,7 @@
 name: Publish public screener
+# ui_only is in the run-name so the late-cron gate can ignore those runs
+# (the Actions event API does not expose workflow_dispatch inputs).
+run-name: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.ui_only == 'true' && 'Publish public screener (ui_only)' || 'Publish public screener' }}
 
 # Runs from the PUBLIC repo (free Actions minutes). Source is checked out from the private repo with a
 # read-only deploy key (environment secret SOURCE_READ_KEY). Logs here are public: keep them quiet.
@@ -23,7 +26,74 @@ concurrency:
 permissions: {}
 
 jobs:
+  # Late-cron guard. GitHub delivers these schedules 1-6 h late (and sometimes not at all).
+  # A scheduled run is skipped when a successful, non-ui_only run already served its slot.
+  # ui_only is detected from the run name (contains "ui_only") or, for older runs still
+  # named "Publish public screener", a skipped "Scan and export" step. Dispatches always run.
+  gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+    outputs:
+      run: ${{ steps.slot.outputs.run }}
+    steps:
+      - name: Slot already served?
+        id: slot
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          CRON: ${{ github.event.schedule }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT" != "schedule" ]; then echo "run=true" >> "$GITHUB_OUTPUT"; exit 0; fi
+          read -r MIN HOUR _ <<<"$CRON"
+          NOW=$(date -u +%s)
+          SLOT=$(date -u -d "$(date -u +%F) $(printf '%02d:%02d' "$HOUR" "$MIN")" +%s)
+          if [ "$SLOT" -gt "$NOW" ]; then SLOT=$((SLOT - 86400)); fi
+          SINCE=$(date -u -d "@$SLOT" +%Y-%m-%dT%H:%M:%SZ)
+
+          # Do not use total_count: ui_only dispatches must not serve the slot.
+          # Event API does not show workflow_dispatch inputs, so detect ui_only from
+          # the run name / display_title (new runs include "ui_only") or, for older
+          # runs still named "Publish public screener", a skipped "Scan and export" step.
+          # Dispatches always run (handled above).
+          RUNS=$(gh api -X GET "repos/${GITHUB_REPOSITORY}/actions/workflows/screener-pages.yml/runs" \
+                  -f status=success -f "created=>=${SINCE}" --paginate \
+                  --jq '.workflow_runs[]? | [.id, (.display_title // .name // ""), .event] | @tsv' || true)
+
+          N=0
+          served_ids=""
+          while IFS=$'\t' read -r ID NAME EV || [ -n "${ID:-}" ]; do
+            [ -z "${ID:-}" ] && continue
+            if printf '%s' "$NAME" | grep -qi 'ui_only'; then
+              echo "ignoring ui_only run $ID ($NAME)"
+              continue
+            fi
+            if printf '%s' "$NAME" | grep -qiE 'Publish public screener|^[[:space:]]*$'; then
+              SKIPPED=$(gh api -X GET "repos/${GITHUB_REPOSITORY}/actions/runs/${ID}/jobs" \
+                --jq '[.jobs[]?.steps[]? | select((.name | test("Scan and export"; "i")) and .conclusion == "skipped")] | length' || echo 0)
+              if [ "${SKIPPED:-0}" -ge 1 ]; then
+                echo "ignoring ui_only run $ID (Scan and export skipped; name=$NAME)"
+                continue
+              fi
+            fi
+            N=$((N + 1))
+            served_ids="${served_ids} ${ID}"
+          done <<< "$RUNS"
+
+          echo "cron '$CRON' slot $SINCE: $N successful non-ui_only run(s) since${served_ids}"
+          if [ "$N" -ge 1 ]; then
+            echo "run=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::slot $SINCE already served; skipping the late scheduled run"
+          else
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          fi
+
   build-and-publish:
+    needs: gate
+    if: ${{ needs.gate.outputs.run == 'true' }}
+
     runs-on: ubuntu-latest
     timeout-minutes: 180
     environment: scanner
@@ -121,6 +191,7 @@ jobs:
         run: npm run build -w @us-stock-monitor/web
 
       - name: Publish to public repo
+        if: ${{ inputs.ui_only == true || steps.export.outputs.ran_full == 'true' }}
         env:
           UI_ONLY: ${{ inputs.ui_only == true && 'true' || 'false' }}
           PUBLISH_TOKEN: ${{ github.token }}
