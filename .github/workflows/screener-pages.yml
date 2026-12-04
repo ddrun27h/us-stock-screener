@@ -49,8 +49,16 @@ jobs:
           if [ "$EVENT" != "schedule" ]; then echo "run=true" >> "$GITHUB_OUTPUT"; exit 0; fi
           read -r MIN HOUR _ <<<"$CRON"
           NOW=$(date -u +%s)
-          SLOT=$(date -u -d "$(date -u +%F) $(printf '%02d:%02d' "$HOUR" "$MIN")" +%s)
-          if [ "$SLOT" -gt "$NOW" ]; then SLOT=$((SLOT - 86400)); fi
+          # GitHub fires these crons hours late AND sometimes early (12-04: the 06:00 Taipei = 22:00 UTC cron started
+          # 21:17 UTC). The slot is the cron occurrence NEAREST to now, so an early start maps to its own upcoming slot
+          # instead of the previous day's slot (which made the gate skip the 12-04 06:00 scheduled run).
+          TODAY=$(date -u -d "$(date -u +%F) $(printf '%02d:%02d' "$HOUR" "$MIN")" +%s)
+          SLOT=$TODAY
+          BEST=$(( TODAY > NOW ? TODAY - NOW : NOW - TODAY ))
+          for CAND in $((TODAY - 86400)) $((TODAY + 86400)); do
+            D=$(( CAND > NOW ? CAND - NOW : NOW - CAND ))
+            if [ "$D" -lt "$BEST" ]; then SLOT=$CAND; BEST=$D; fi
+          done
           SINCE=$(date -u -d "@$SLOT" +%Y-%m-%dT%H:%M:%SZ)
 
           # Do not use total_count: ui_only dispatches must not serve the slot.
@@ -70,13 +78,13 @@ jobs:
               echo "ignoring ui_only run $ID ($NAME)"
               continue
             fi
-            if printf '%s' "$NAME" | grep -qiE 'Publish public screener|^[[:space:]]*$'; then
-              SKIPPED=$(gh api -X GET "repos/${GITHUB_REPOSITORY}/actions/runs/${ID}/jobs" \
-                --jq '[.jobs[]?.steps[]? | select((.name | test("Scan and export"; "i")) and .conclusion == "skipped")] | length' || echo 0)
-              if [ "${SKIPPED:-0}" -ge 1 ]; then
-                echo "ignoring ui_only run $ID (Scan and export skipped; name=$NAME)"
-                continue
-              fi
+            # A run serves the slot only if its build-and-publish job ran and published: ui_only runs skip
+            # "Scan and export", and a run skipped by this gate has the build-and-publish job itself skipped.
+            JOBS=$(gh api -X GET "repos/${GITHUB_REPOSITORY}/actions/runs/${ID}/jobs" \
+              --jq '[.jobs[]? | select(.name == "build-and-publish")] | if length == 0 then "missing" elif ([.[] | select(.conclusion == "skipped" or .conclusion == "failure" or .conclusion == "cancelled")] | length) > 0 then "notbuilt" elif ([.[].steps[]? | select((.name | test("Scan and export"; "i")) and .conclusion == "skipped")] | length) > 0 then "uionly" else "published" end' || echo unknown)
+            if [ "$JOBS" != "published" ]; then
+              echo "ignoring run $ID ($NAME): $JOBS"
+              continue
             fi
             N=$((N + 1))
             served_ids="${served_ids} ${ID}"
@@ -260,5 +268,21 @@ jobs:
           git -C .publish remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
           AUTH=$(printf 'x-access-token:%s' "$PUBLISH_TOKEN" | base64 -w0)
           echo "::add-mask::$AUTH"
-          GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.extraheader GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $AUTH" \
-            git -C .publish push -u origin gh-pages
+          export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.extraheader GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $AUTH"
+          # Push with retry: a concurrent publisher (the private workflow before it was disabled, or a manual push) can make
+          # the push non-fast-forward (12-02 12-03: 3 runs lost this way). This run's tree is a complete site snapshot, so on
+          # rejection re-commit that snapshot on top of the new remote gh-pages (never force) and push again.
+          pushed=false
+          for attempt in 1 2 3 4; do
+            if git -C .publish push origin HEAD:gh-pages; then pushed=true; break; fi
+            echo "::warning::gh-pages push attempt $attempt rejected; re-basing our snapshot on the latest remote gh-pages"
+            git -C .publish fetch --depth 1 origin gh-pages || true
+            git -C .publish reset --soft FETCH_HEAD
+            if git -C .publish diff --cached --quiet; then
+              echo "remote gh-pages already has this snapshot"
+              pushed=true; break
+            fi
+            git -C .publish commit -m "Publish screener $(date -u +%Y-%m-%dT%H:%MZ) (retry $attempt)"
+            sleep $((attempt * 5))
+          done
+          [ "$pushed" = true ] || { echo "::error::gh-pages push failed after retries"; exit 1; }
