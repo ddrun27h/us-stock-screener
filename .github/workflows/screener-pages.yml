@@ -35,9 +35,19 @@ jobs:
     timeout-minutes: 5
     permissions:
       actions: read
+      contents: read
     outputs:
       run: ${{ steps.slot.outputs.run }}
     steps:
+      - name: Checkout gate scripts
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+
+      - name: Gate slot tests
+        run: bash .github/scripts/test-gate-slot.sh
+
       - name: Slot already served?
         id: slot
         env:
@@ -49,17 +59,12 @@ jobs:
           if [ "$EVENT" != "schedule" ]; then echo "run=true" >> "$GITHUB_OUTPUT"; exit 0; fi
           read -r MIN HOUR _ <<<"$CRON"
           NOW=$(date -u +%s)
-          # GitHub fires these crons hours late AND sometimes early (12-04: the 06:00 Taipei = 22:00 UTC cron started
-          # 21:17 UTC). The slot is the cron occurrence NEAREST to now, so an early start maps to its own upcoming slot
-          # instead of the previous day's slot (which made the gate skip the 12-04 06:00 scheduled run).
-          TODAY=$(date -u -d "$(date -u +%F) $(printf '%02d:%02d' "$HOUR" "$MIN")" +%s)
-          SLOT=$TODAY
-          BEST=$(( TODAY > NOW ? TODAY - NOW : NOW - TODAY ))
-          for CAND in $((TODAY - 86400)) $((TODAY + 86400)); do
-            D=$(( CAND > NOW ? CAND - NOW : NOW - CAND ))
-            if [ "$D" -lt "$BEST" ]; then SLOT=$CAND; BEST=$D; fi
-          done
-          SINCE=$(date -u -d "@$SLOT" +%Y-%m-%dT%H:%M:%SZ)
+          # Slot = the most recent publish slot that has already passed (any cron), except that the cron's own
+          # occurrence up to 1 h ahead counts (GitHub sometimes starts early). Logic + tests: .github/scripts/.
+          SLOT=$(bash .github/scripts/gate-slot.sh "$NOW" "$(printf '%02d:%02d' "$HOUR" "$MIN")")
+          if [ "$SLOT" -gt "$NOW" ]; then SINCE_EPOCH=$((SLOT - 3600)); else SINCE_EPOCH=$SLOT; fi
+          SINCE=$(date -u -d "@$SINCE_EPOCH" +%Y-%m-%dT%H:%M:%SZ)
+          echo "slot $(date -u -d "@$SLOT" +%FT%H:%MZ) (= $(TZ=Asia/Taipei date -d "@$SLOT" '+%m-%d %H:%M') Taipei)"
 
           # Do not use total_count: ui_only dispatches must not serve the slot.
           # Event API does not show workflow_dispatch inputs, so detect ui_only from
@@ -152,6 +157,15 @@ jobs:
 
       - name: Install
         run: npm ci
+
+      # Review item 8: nothing is scanned or published unless the server + web tests and the web type check pass.
+      # The headless-Chrome layout tests need the dev box's fonts (Inter / Noto CJK paths) and run there before every ship.
+      - name: Tests and type checks
+        run: |
+          set -e
+          (cd packages/server && npx vitest run)
+          (cd packages/web && npx tsc -b)
+          (cd packages/web && npx vitest run --exclude 'tests/*layout*' --exclude 'tests/light-badge-fit*' --exclude 'tests/ohlc-date-fit*' --exclude 'tests/vix-header-fit*')
 
       - name: Fetch previous public output
         run: |
@@ -286,3 +300,15 @@ jobs:
             sleep $((attempt * 5))
           done
           [ "$pushed" = true ] || { echo "::error::gh-pages push failed after retries"; exit 1; }
+
+      # Review item 8: read the LIVE scan.json after publishing (waits for Pages to serve this run's export, max 10 min):
+      # freshness, AI-vs-price consistency, 市場概況 rules. A failure marks the run red but never unpublishes or rolls back.
+      - name: Post-publish live check
+        if: ${{ steps.export.outputs.ran_full == 'true' || inputs.ui_only == true }}
+        env:
+          UI_ONLY: ${{ inputs.ui_only == true && 'true' || 'false' }}
+        run: |
+          LOCAL=""
+          # Full runs: wait until Pages serves this run's export (same completedAt). ui_only keeps the live data as is.
+          if [ "$UI_ONLY" != "true" ]; then LOCAL="$GITHUB_WORKSPACE/packages/web/public/data/scan.json"; fi
+          npm run check:live -w @us-stock-monitor/server -- https://ddrun27h.github.io/us-stock-screener/data/scan.json $LOCAL
