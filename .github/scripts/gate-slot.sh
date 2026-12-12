@@ -9,6 +9,13 @@ set -euo pipefail
 NOW=${1:-$(date -u +%s)}
 OWN=${2:-}
 SLOTS=${GATE_SLOTS:-"22:00 04:30 11:00"}   # UTC = 06:00 / 12:30 / 19:00 Asia/Taipei
+# Off-peak backup crons (GitHub schedules can be late or dropped). Each backup cron belongs to one slot;
+# map it to that slot's time so the early-start rule below applies to the slot, not to the backup time.
+case "$OWN" in
+  22:07|23:07) OWN=22:00 ;;   # 06:07 / 07:07 Taipei -> 06:00 slot
+  04:37|05:37) OWN=04:30 ;;   # 12:37 / 13:37 Taipei -> 12:30 slot
+  11:07|12:07) OWN=11:00 ;;   # 19:07 / 20:07 Taipei -> 19:00 slot
+esac
 EARLY_SEC=${GATE_EARLY_SEC:-3600}
 if [ -n "$OWN" ]; then
   for D in "$(date -u -d "@$NOW" +%F)" "$(date -u -d "@$NOW" +%F) +1 day"; do

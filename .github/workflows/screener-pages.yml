@@ -8,10 +8,18 @@ run-name: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.ui
 
 on:
   schedule:
-    # UTC crons = 06:00 / 12:30 / 19:00 Asia/Taipei (UTC+8, no DST)
-    - cron: "0 22 * * *"
-    - cron: "30 4 * * *"
-    - cron: "0 11 * * *"
+    # Off-peak backup crons (the primary trigger is an external dispatch near each slot).
+    # UTC; Taipei = UTC+8, no DST. Each slot has two backups, off the top/half hour:
+    #   06:00 Taipei slot: 06:07 (22:07 UTC) and 07:07 (23:07 UTC)
+    #   12:30 Taipei slot: 12:37 (04:37 UTC) and 13:37 (05:37 UTC)
+    #   19:00 Taipei slot: 19:07 (11:07 UTC) and 20:07 (12:07 UTC)
+    # The gate below skips a backup whose slot a successful non-ui_only run already served.
+    - cron: "7 22 * * *"
+    - cron: "7 23 * * *"
+    - cron: "37 4 * * *"
+    - cron: "37 5 * * *"
+    - cron: "7 11 * * *"
+    - cron: "7 12 * * *"
   workflow_dispatch:
     inputs:
       ui_only:
