@@ -27,7 +27,7 @@ on:
         description: "UI only: rebuild the web bundle and republish it with the live site's data files unchanged (no scan, no AI, no data regeneration)"
         type: boolean
         default: false
-push:
+  push:
     branches: [main]
     paths: [".github/trigger.txt"]
 
